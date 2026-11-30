@@ -1,0 +1,17 @@
+# gortex | https://g-world.fun
+name: G-Scarcity
+version: '${version}'
+main: xyz.gortex.gmcplugins.scarcity.paper.ScarcityPlugin
+api-version: '1.16'
+author: gortex
+depend: [G-Core]
+commands:
+  gscarcity:
+    usage: /gscarcity status [страница] или /gscarcity reset confirm
+permissions:
+  gscarcity.status:
+    description: Смотреть остаток своих квот
+    default: true
+  gscarcity.reset:
+    description: Сбрасывать локальные квоты добычи
+    default: op

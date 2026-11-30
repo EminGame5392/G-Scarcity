@@ -1,0 +1,9 @@
+# Copyright (c) 2026 gortex — https://gortex.xyz — https://gortex.xyz/gmcplugins
+# SPDX-License-Identifier: GPL-3.0-only
+# gortex | https://g-world.fun
+* text=auto
+*.bat text eol=crlf whitespace=cr-at-eol
+*.jar binary
+*.md text eol=lf
+*.sh text eol=lf
+config/api/*.txt text eol=lf

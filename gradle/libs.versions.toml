@@ -1,0 +1,18 @@
+[versions]
+g-core = "1.0.0-SNAPSHOT"
+jacoco = "0.8.16"
+junit = "5.14.4"
+paper-api = "1.16.5-R0.1-20211218.082619-371"
+shadow = "9.6.1"
+vault-api = "1.7.1"
+
+[libraries]
+g-core-api = { module = "xyz.gortex.gmcplugins:g-core-api", version.ref = "g-core" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
+junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }
+paper-api = { module = "com.destroystokyo.paper:paper-api", version.ref = "paper-api" }
+vault-api = { module = "com.github.MilkBowl:VaultAPI", version.ref = "vault-api" }
+
+[plugins]
+shadow = { id = "com.gradleup.shadow", version.ref = "shadow" }

@@ -1,0 +1,27 @@
+# gortex | https://g-world.fun
+enable-volatile-quotas: false
+worlds: []
+player-limit: 500
+quotas: {}
+block-drop-quotas: {}
+entity-drop-quotas: {}
+fishing-quotas: {}
+container-loot-quotas: {}
+crafting-quotas: {}
+window:
+  mode: permanent
+  calendar-period: day
+  calendar-zone: UTC
+  rolling-seconds: 3600
+  rolling-max-events: 16384
+messages:
+  denied: 'Лимит добычи исчерпан или учёт заполнен.'
+  craft-single-only: 'Заберите весь результат одним обычным кликом.'
+  status-line: '{source}: {material} — {remaining}/{limit}'
+  status-page: 'Квоты, страница {page}/{pages}.'
+  status-invalid-page: 'Введите /gscarcity status <страница>.'
+  status-empty: 'Квоты не настроены.'
+  status-player-only: 'Статус доступен игроку.'
+  no-command-permission: 'Нет права на команду.'
+  confirm-reset: 'Чтобы сбросить локальные квоты, выполните /gscarcity reset confirm.'
+  reset: 'Локальные квоты сброшены.'
