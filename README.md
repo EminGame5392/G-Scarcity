@@ -59,9 +59,9 @@ sh gradlew check :distributions:legacy:verifyLegacyJar
 
 Чтобы добавить общий потолок поверх лимитов игрока, настройте для `gscarcity`
 одну общую базу на всех серверах через [профиль G-Core](https://github.com/EminGame5392/G-Core/blob/main/docs/public/data.md).
-Сетевой режим проверен на Purpur с PostgreSQL 18. Для MariaDB и MySQL
-реализованы отдельные SQL-настройки и модульные проверки. Клиентский
-прогон с этими двумя движками ещё предстоит.
+Сетевой режим проверен на Purpur с PostgreSQL 18 и MariaDB 11.4.14.
+Для MariaDB и MySQL заведите базу в `utf8mb4`. Проверки SQL-политики
+MySQL прошли в модульных тестах, отдельный прогон с MySQL ещё предстоит.
 
 ```yaml
 enable-volatile-quotas: true
