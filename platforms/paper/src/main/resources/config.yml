@@ -14,6 +14,11 @@ window:
   calendar-zone: UTC
   rolling-seconds: 3600
   rolling-max-events: 16384
+network:
+  enabled: false
+  profile: default
+  reservation-size: 1
+  rolling-lease-seconds: 10
 messages:
   denied: 'Лимит добычи исчерпан или учёт заполнен.'
   craft-single-only: 'Заберите весь результат одним обычным кликом.'

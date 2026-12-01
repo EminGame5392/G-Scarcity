@@ -27,6 +27,8 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.minecart.StorageMinecart;
+import org.bukkit.event.Cancellable;
+import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -58,13 +60,15 @@ final class VolatileQuotas implements Listener {
     private final Map<Material, Rule> crafting = new EnumMap<>(Material.class);
     private final Map<String, Map<Material, Rule>> configuredRules = new LinkedHashMap<>();
     private QuotaLedger<Rule> ledger;
+    private NetworkQuotas network;
 
     private VolatileQuotas(Plugin plugin) {
         this.plugin = plugin;
     }
 
     static VolatileQuotas enable(Plugin plugin, Clock clock) {
-        if (plugin.getServer().getServicesManager().load(GCoreApi.class) == null) {
+        GCoreApi core = plugin.getServer().getServicesManager().load(GCoreApi.class);
+        if (core == null) {
             plugin.getLogger().severe("Сервис G-Core недоступен.");
             plugin.getServer().getPluginManager().disablePlugin(plugin);
             return null;
@@ -76,6 +80,9 @@ final class VolatileQuotas implements Listener {
         VolatileQuotas quotas = new VolatileQuotas(plugin);
         try {
             quotas.load(clock);
+            if (plugin.getConfig().getBoolean("network.enabled")) {
+                quotas.network = new NetworkQuotas(plugin, core, plugin.getConfig());
+            }
         } catch (IllegalArgumentException | DateTimeException invalid) {
             plugin.getLogger().severe(invalid.getMessage());
             plugin.getServer().getPluginManager().disablePlugin(plugin);
@@ -115,7 +122,7 @@ final class VolatileQuotas implements Listener {
                     || !quotas.isInt(type) || limit < 0 || limit > MAX_QUOTA) {
                 throw new IllegalArgumentException("Некорректная квота " + path + "." + type);
             }
-            rules.put(material, new Rule(limit));
+            rules.put(material, new Rule(path + ":" + material.name(), limit));
         }
         if (!rules.isEmpty()) {
             configuredRules.put(path, rules);
@@ -218,11 +225,34 @@ final class VolatileQuotas implements Listener {
                 Rule rule = entry.getValue();
                 sender.sendMessage(format.replace("{source}", source.getKey())
                         .replace("{material}", entry.getKey().name())
-                        .replace("{remaining}", Integer.toString(ledger.remaining(id, rule, rule.limit)))
+                        .replace("{remaining}", Integer.toString(remaining(id, rule)))
                         .replace("{limit}", Integer.toString(rule.limit)));
                 emitted++;
             }
         }
+    }
+
+    void close() {
+        if (network != null) {
+            network.close();
+        }
+    }
+
+    private int remaining(UUID player, Rule rule) {
+        int local = ledger.remaining(player, rule, rule.limit);
+        return network == null ? local : Math.min(local, network.remaining(rule.key));
+    }
+
+    private boolean allows(Event event, Player player, Rule rule, int amount) {
+        return ledger.available(player.getUniqueId(), rule, rule.limit, amount)
+                && (network == null || network.claim(event, rule.key, rule.limit, amount));
+    }
+
+    private boolean accepted(Event event) {
+        if (network != null) {
+            network.finish(event);
+        }
+        return !(event instanceof Cancellable) || !((Cancellable) event).isCancelled();
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -230,17 +260,17 @@ final class VolatileQuotas implements Listener {
         Material type = event.getBlock().getType();
         Rule rule = limits.get(type);
         if (rule != null && worlds.contains(event.getBlock().getWorld().getName())
-                && !ledger.available(event.getPlayer().getUniqueId(), rule, rule.limit)) {
+                && !allows(event, event.getPlayer(), rule, 1)) {
             event.setCancelled(true);
             notifyDenied(event.getPlayer());
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR)
     public void count(BlockBreakEvent event) {
         Material type = event.getBlock().getType();
         Rule rule = limits.get(type);
-        if (rule != null && worlds.contains(event.getBlock().getWorld().getName())) {
+        if (accepted(event) && rule != null && worlds.contains(event.getBlock().getWorld().getName())) {
             ledger.record(event.getPlayer().getUniqueId(), rule, rule.limit);
         }
     }
@@ -249,20 +279,20 @@ final class VolatileQuotas implements Listener {
     public void filterEntityDrops(EntityDeathEvent event) {
         Player killer = creditedKiller(event);
         if (killer != null) {
-            filterDrops(killer, event.getDrops(), entityDrops, Function.identity());
+            filterDrops(event, killer, event.getDrops(), entityDrops, Function.identity());
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void filterBlockDrops(BlockDropItemEvent event) {
         if (trackedBlockDrops(event)) {
-            filterDrops(event.getPlayer(), event.getItems(), blockDrops, Item::getItemStack);
+            filterDrops(event, event.getPlayer(), event.getItems(), blockDrops, Item::getItemStack);
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR)
     public void countBlockDrops(BlockDropItemEvent event) {
-        if (trackedBlockDrops(event)) {
+        if (accepted(event) && trackedBlockDrops(event)) {
             ledger.recordBatch(event.getPlayer().getUniqueId(),
                     dropAmounts(event.getItems(), blockDrops, Item::getItemStack), rule -> rule.limit);
         }
@@ -272,18 +302,22 @@ final class VolatileQuotas implements Listener {
         return !blockDrops.isEmpty() && worlds.contains(event.getBlock().getWorld().getName());
     }
 
-    private <T> void filterDrops(Player player, List<T> drops, Map<Material, Rule> rules, Function<T, ItemStack> stack) {
+    private <T> void filterDrops(Event event, Player player, List<T> drops,
+                                 Map<Material, Rule> rules, Function<T, ItemStack> stack) {
         Map<Rule, Integer> amounts = dropAmounts(drops, rules, stack);
         amounts.entrySet().removeIf(entry ->
-                ledger.available(player.getUniqueId(), entry.getKey(), entry.getKey().limit, entry.getValue()));
+                allows(event, player, entry.getKey(), entry.getValue()));
         if (!amounts.isEmpty()) {
             drops.removeIf(drop -> drop != null && amounts.containsKey(ruleFor(stack.apply(drop), rules)));
             notifyDenied(player);
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR)
     public void countEntityDrops(EntityDeathEvent event) {
+        if (!accepted(event)) {
+            return;
+        }
         Player killer = creditedKiller(event);
         if (killer != null) {
             ledger.recordBatch(killer.getUniqueId(),
@@ -303,12 +337,15 @@ final class VolatileQuotas implements Listener {
     public void filterContainerLoot(LootGenerateEvent event) {
         Player player = containerOpener(event);
         if (player != null) {
-            filterDrops(player, event.getLoot(), containerLoot, Function.identity());
+            filterDrops(event, player, event.getLoot(), containerLoot, Function.identity());
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR)
     public void countContainerLoot(LootGenerateEvent event) {
+        if (!accepted(event)) {
+            return;
+        }
         Player player = containerOpener(event);
         if (player != null) {
             ledger.recordBatch(player.getUniqueId(),
@@ -348,14 +385,17 @@ final class VolatileQuotas implements Listener {
     public void enforceFishing(PlayerFishEvent event) {
         ItemStack caught = fishingCatch(event);
         Rule rule = caught == null ? null : catches.get(caught.getType());
-        if (rule != null && !ledger.available(event.getPlayer().getUniqueId(), rule, rule.limit, caught.getAmount())) {
+        if (rule != null && !allows(event, event.getPlayer(), rule, caught.getAmount())) {
             event.setCancelled(true);
             notifyDenied(event.getPlayer());
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR)
     public void countFishing(PlayerFishEvent event) {
+        if (!accepted(event)) {
+            return;
+        }
         ItemStack caught = fishingCatch(event);
         Rule rule = caught == null ? null : catches.get(caught.getType());
         if (rule != null) {
@@ -384,15 +424,15 @@ final class VolatileQuotas implements Listener {
             event.setCancelled(true);
             player.sendMessage(plugin.getConfig().getString("messages.craft-single-only",
                     "Заберите весь результат одним обычным кликом."));
-        } else if (!ledger.available(player.getUniqueId(), rule, rule.limit, result.getAmount())) {
+        } else if (!allows(event, player, rule, result.getAmount())) {
             event.setCancelled(true);
             notifyDenied(player);
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR)
     public void countCrafting(CraftItemEvent event) {
-        if (event.getAction() == InventoryAction.PICKUP_ALL) {
+        if (accepted(event) && event.getAction() == InventoryAction.PICKUP_ALL) {
             ItemStack result = craftResult(event);
             Rule rule = ruleFor(result, crafting);
             if (rule != null) {
@@ -415,9 +455,11 @@ final class VolatileQuotas implements Listener {
     }
 
     private static final class Rule {
+        final String key;
         final int limit;
 
-        Rule(int limit) {
+        Rule(String key, int limit) {
+            this.key = key;
             this.limit = limit;
         }
     }

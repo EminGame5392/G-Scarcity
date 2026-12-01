@@ -11,7 +11,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.logging.Logger;
 import org.bukkit.Material;
 import org.bukkit.Location;
@@ -44,8 +46,12 @@ import org.bukkit.loot.LootTable;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.ServicesManager;
+import org.bukkit.scheduler.BukkitScheduler;
+import org.bukkit.scheduler.BukkitTask;
 import org.junit.jupiter.api.Test;
 import xyz.gortex.gmcplugins.core.GCoreApi;
+import xyz.gortex.gmcplugins.core.data.DatabaseRegistration;
+import xyz.gortex.gmcplugins.core.data.DatabaseService;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -72,7 +78,43 @@ class VolatileQuotasTest {
         EventHandler monitor = VolatileQuotas.class.getMethod("count", BlockBreakEvent.class)
                 .getAnnotation(EventHandler.class);
         assertEquals(EventPriority.MONITOR, monitor.priority());
-        assertTrue(monitor.ignoreCancelled());
+        assertFalse(monitor.ignoreCancelled());
+    }
+
+    @Test
+    void networkQuotaUsesOnlyConfirmedUnitsAfterStorageFailureAndRefundsCancelledBreaks() throws Exception {
+        Fixture state = new Fixture(ENABLED + "quotas: {IRON_ORE: 3}\n"
+                + "network: {enabled: true, reservation-size: 2}", true);
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        assertTrue(state.breakBlock(first, Material.IRON_ORE, "mine", false));
+        state.tick.run();
+        state.opened.complete(state.database);
+        state.tick.run();
+        state.tick.run();
+        state.reservation.complete(new NetworkQuotaStorage.Grant(2, Long.MAX_VALUE));
+        state.tick.run();
+        assertTrue(state.breakBlock(first, Material.IRON_ORE, "mine", true));
+        assertFalse(state.breakBlock(first, Material.IRON_ORE, "mine", false));
+        assertFalse(state.breakBlock(second, Material.IRON_ORE, "mine2", false));
+        assertTrue(state.breakBlock(first, Material.IRON_ORE, "mine", false));
+        state.tick.run();
+        state.reservation.completeExceptionally(new IllegalStateException("Нет соединения"));
+        state.tick.run();
+        assertTrue(state.breakBlock(second, Material.IRON_ORE, "mine2", false));
+        state.listener.close();
+        assertTrue(state.taskCancelled);
+        assertTrue(state.databaseClosed);
+    }
+
+    @Test
+    void closesRegistrationThatBecomesAvailableAfterDisable() throws Exception {
+        Fixture state = new Fixture(ENABLED + "quotas: {}\nnetwork: {enabled: true}", true);
+        state.tick.run();
+        state.listener.close();
+        state.opened.complete(state.database);
+        assertTrue(state.databaseClosed);
+        assertTrue(state.taskCancelled);
     }
 
     @Test
@@ -236,12 +278,35 @@ class VolatileQuotasTest {
         final List<String> messages = new ArrayList<>();
         boolean disabled;
         boolean defaultSaved;
+        boolean taskCancelled;
+        boolean databaseClosed;
         VolatileQuotas listener;
+        Runnable tick;
+        final CompletableFuture<DatabaseRegistration> opened = new CompletableFuture<>();
+        CompletableFuture<NetworkQuotaStorage.Grant> reservation;
+        final DatabaseRegistration database = fake(DatabaseRegistration.class, (proxy, method, args) -> {
+            if (method.getName().equals("close")) {
+                databaseClosed = true;
+                return null;
+            }
+            reservation = new CompletableFuture<>();
+            return reservation;
+        });
 
         Fixture(String yaml, boolean coreAvailable) throws Exception {
             YamlConfiguration config = new YamlConfiguration();
             config.loadFromString(yaml);
-            GCoreApi core = fake(GCoreApi.class, (proxy, method, args) -> null);
+            DatabaseService storage = definition -> opened;
+            GCoreApi core = fake(GCoreApi.class, (proxy, method, args) ->
+                    fake(method.getReturnType(), (services, serviceMethod, keys) -> Optional.of(storage)));
+            BukkitTask task = fake(BukkitTask.class, (proxy, method, args) -> {
+                taskCancelled = true;
+                return null;
+            });
+            BukkitScheduler scheduler = fake(BukkitScheduler.class, (proxy, method, args) -> {
+                tick = (Runnable) args[1];
+                return task;
+            });
             ServicesManager services = fake(ServicesManager.class, (proxy, method, args) ->
                     coreAvailable ? core : null);
             PluginManager plugins = fake(PluginManager.class, (proxy, method, args) -> {
@@ -259,6 +324,7 @@ class VolatileQuotasTest {
                 switch (method.getName()) {
                     case "getServicesManager": return services;
                     case "getPluginManager": return plugins;
+                    case "getScheduler": return scheduler;
                     default: throw new AssertionError(method);
                 }
             });
@@ -295,9 +361,7 @@ class VolatileQuotasTest {
             if (cancelledBeforeMonitor) {
                 event.setCancelled(true);
             }
-            if (!event.isCancelled()) {
-                listener.count(event);
-            }
+            listener.count(event);
             return event.isCancelled();
         }
 
