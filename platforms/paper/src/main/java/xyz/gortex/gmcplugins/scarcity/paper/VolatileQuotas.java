@@ -61,6 +61,8 @@ final class VolatileQuotas implements Listener {
     private final Map<String, Map<Material, Rule>> configuredRules = new LinkedHashMap<>();
     private QuotaLedger<Rule> ledger;
     private NetworkQuotas network;
+    private LocalQuotaPersistence<Rule> persistence;
+    private boolean bulkCrafting;
 
     private VolatileQuotas(Plugin plugin) {
         this.plugin = plugin;
@@ -83,7 +85,11 @@ final class VolatileQuotas implements Listener {
             if (plugin.getConfig().getBoolean("network.enabled")) {
                 quotas.network = new NetworkQuotas(plugin, core, plugin.getConfig());
             }
+            if (plugin.getConfig().getBoolean("persistence.enabled")) {
+                quotas.startPersistence(plugin.getConfig());
+            }
         } catch (IllegalArgumentException | DateTimeException invalid) {
+            quotas.close();
             plugin.getLogger().severe(invalid.getMessage());
             plugin.getServer().getPluginManager().disablePlugin(plugin);
             return null;
@@ -92,7 +98,20 @@ final class VolatileQuotas implements Listener {
         return quotas;
     }
 
+    private void startPersistence(ConfigurationSection config) {
+        int seconds = config.getInt("persistence.interval-seconds", 5);
+        if (seconds < 1 || seconds > 60 || config.getInt("player-limit") > 1000
+                || (config.contains("persistence.interval-seconds") && !config.isInt("persistence.interval-seconds"))) {
+            throw new IllegalArgumentException("Для сохранения нужны interval-seconds 1–60 и player-limit до 1000.");
+        }
+        Map<String, Rule> keys = new HashMap<>();
+        configuredRules.values().forEach(rules -> rules.values().forEach(rule -> keys.put(rule.key, rule)));
+        persistence = new LocalQuotaPersistence<>(plugin, ledger, NetworkQuotaWindow.read(config).id(),
+                seconds, keys::get, rule -> rule.key);
+    }
+
     private void load(Clock clock) {
+        bulkCrafting = plugin.getConfig().getBoolean("crafting-bulk");
         if (!plugin.getConfig().isList("worlds") || !plugin.getConfig().isInt("player-limit")) {
             throw new IllegalArgumentException("Проверьте worlds и player-limit.");
         }
@@ -175,7 +194,12 @@ final class VolatileQuotas implements Listener {
                     "Чтобы сбросить локальные квоты, выполните /gscarcity reset confirm."));
             return true;
         }
+        if (persistence != null && !persistence.ready()) {
+            sender.sendMessage(plugin.getConfig().getString("messages.not-ready", "Локальные квоты недоступны."));
+            return true;
+        }
         ledger.reset();
+        changed();
         plugin.getLogger().info(() -> "Локальные квоты сброшены оператором " + sender.getName());
         sender.sendMessage(plugin.getConfig().getString("messages.reset", "Локальные квоты сброшены."));
         return true;
@@ -233,19 +257,32 @@ final class VolatileQuotas implements Listener {
     }
 
     void close() {
+        if (persistence != null) {
+            persistence.close();
+        }
         if (network != null) {
             network.close();
         }
     }
 
     private int remaining(UUID player, Rule rule) {
+        if (persistence != null && !persistence.ready()) {
+            return 0;
+        }
         int local = ledger.remaining(player, rule, rule.limit);
         return network == null ? local : Math.min(local, network.remaining(rule.key));
     }
 
     private boolean allows(Event event, Player player, Rule rule, int amount) {
-        return ledger.available(player.getUniqueId(), rule, rule.limit, amount)
+        return (persistence == null || persistence.ready())
+                && ledger.available(player.getUniqueId(), rule, rule.limit, amount)
                 && (network == null || network.claim(event, rule.key, rule.limit, amount));
+    }
+
+    private void changed() {
+        if (persistence != null) {
+            persistence.changed();
+        }
     }
 
     private boolean accepted(Event event) {
@@ -271,7 +308,9 @@ final class VolatileQuotas implements Listener {
         Material type = event.getBlock().getType();
         Rule rule = limits.get(type);
         if (accepted(event) && rule != null && worlds.contains(event.getBlock().getWorld().getName())) {
-            ledger.record(event.getPlayer().getUniqueId(), rule, rule.limit);
+            if (ledger.record(event.getPlayer().getUniqueId(), rule, rule.limit)) {
+                changed();
+            }
         }
     }
 
@@ -293,8 +332,10 @@ final class VolatileQuotas implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void countBlockDrops(BlockDropItemEvent event) {
         if (accepted(event) && trackedBlockDrops(event)) {
-            ledger.recordBatch(event.getPlayer().getUniqueId(),
-                    dropAmounts(event.getItems(), blockDrops, Item::getItemStack), rule -> rule.limit);
+            if (ledger.recordBatch(event.getPlayer().getUniqueId(),
+                    dropAmounts(event.getItems(), blockDrops, Item::getItemStack), rule -> rule.limit)) {
+                changed();
+            }
         }
     }
 
@@ -320,8 +361,10 @@ final class VolatileQuotas implements Listener {
         }
         Player killer = creditedKiller(event);
         if (killer != null) {
-            ledger.recordBatch(killer.getUniqueId(),
-                    dropAmounts(event.getDrops(), entityDrops, Function.identity()), rule -> rule.limit);
+            if (ledger.recordBatch(killer.getUniqueId(),
+                    dropAmounts(event.getDrops(), entityDrops, Function.identity()), rule -> rule.limit)) {
+                changed();
+            }
         }
     }
 
@@ -348,8 +391,10 @@ final class VolatileQuotas implements Listener {
         }
         Player player = containerOpener(event);
         if (player != null) {
-            ledger.recordBatch(player.getUniqueId(),
-                    dropAmounts(event.getLoot(), containerLoot, Function.identity()), rule -> rule.limit);
+            if (ledger.recordBatch(player.getUniqueId(),
+                    dropAmounts(event.getLoot(), containerLoot, Function.identity()), rule -> rule.limit)) {
+                changed();
+            }
         }
     }
 
@@ -399,7 +444,9 @@ final class VolatileQuotas implements Listener {
         ItemStack caught = fishingCatch(event);
         Rule rule = caught == null ? null : catches.get(caught.getType());
         if (rule != null) {
-            ledger.record(event.getPlayer().getUniqueId(), rule, rule.limit, caught.getAmount());
+            if (ledger.record(event.getPlayer().getUniqueId(), rule, rule.limit, caught.getAmount())) {
+                changed();
+            }
         }
     }
 
@@ -420,7 +467,9 @@ final class VolatileQuotas implements Listener {
             return;
         }
         Player player = (Player) event.getWhoClicked();
-        if (event.getAction() != InventoryAction.PICKUP_ALL) {
+        if (bulkCrafting && event.isShiftClick() && event.getAction() == InventoryAction.MOVE_TO_OTHER_INVENTORY) {
+            enforceBulkCrafting(event, player, result, rule);
+        } else if (event.getAction() != InventoryAction.PICKUP_ALL) {
             event.setCancelled(true);
             player.sendMessage(plugin.getConfig().getString("messages.craft-single-only",
                     "Заберите весь результат одним обычным кликом."));
@@ -430,13 +479,54 @@ final class VolatileQuotas implements Listener {
         }
     }
 
+    private void enforceBulkCrafting(CraftItemEvent event, Player player, ItemStack result, Rule rule) {
+        event.setCancelled(true);
+        if (persistence != null && !persistence.ready()) {
+            notifyDenied(player);
+            return;
+        }
+        int local = ledger.remaining(player.getUniqueId(), rule, rule.limit);
+        int available = network == null ? local : Math.min(local, Math.max(result.getAmount(), network.remaining(rule.key)));
+        BulkCraft plan = BulkCraft.plan(event, player, result, available);
+        if (plan == null) {
+            player.sendMessage(plugin.getConfig().getString("messages.craft-single-only",
+                    "Заберите весь результат одним обычным кликом."));
+            return;
+        }
+        if (!allows(event, player, rule, plan.amount)) {
+            notifyDenied(player);
+            return;
+        }
+        boolean committed = false;
+        ItemStack[] beforeMatrix = event.getInventory().getMatrix();
+        ItemStack[] beforeStorage = player.getInventory().getStorageContents();
+        try {
+            if (ledger.record(player.getUniqueId(), rule, rule.limit, plan.amount)) {
+                changed();
+                event.getInventory().setMatrix(plan.ingredients);
+                player.getInventory().setStorageContents(plan.storage);
+                committed = true;
+            }
+        } catch (RuntimeException failure) {
+            event.getInventory().setMatrix(beforeMatrix);
+            player.getInventory().setStorageContents(beforeStorage);
+            plugin.getLogger().warning("Массовый крафт не завершён: " + failure.getClass().getSimpleName());
+        } finally {
+            if (network != null) {
+                network.finish(event, committed);
+            }
+        }
+    }
+
     @EventHandler(priority = EventPriority.MONITOR)
     public void countCrafting(CraftItemEvent event) {
         if (accepted(event) && event.getAction() == InventoryAction.PICKUP_ALL) {
             ItemStack result = craftResult(event);
             Rule rule = ruleFor(result, crafting);
             if (rule != null) {
-                ledger.record(event.getWhoClicked().getUniqueId(), rule, rule.limit, result.getAmount());
+                if (ledger.record(event.getWhoClicked().getUniqueId(), rule, rule.limit, result.getAmount())) {
+                    changed();
+                }
             }
         }
     }

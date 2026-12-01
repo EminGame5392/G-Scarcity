@@ -74,8 +74,12 @@ final class NetworkQuotas {
     }
 
     void finish(Event event) {
+        finish(event, !(event instanceof Cancellable) || !((Cancellable) event).isCancelled());
+    }
+
+    void finish(Event event, boolean committed) {
         List<Charge> accepted = charges.remove(event);
-        if (accepted != null && event instanceof Cancellable && ((Cancellable) event).isCancelled()) {
+        if (accepted != null && !committed) {
             accepted.forEach(charge -> charge.balance.units += charge.amount);
         }
     }

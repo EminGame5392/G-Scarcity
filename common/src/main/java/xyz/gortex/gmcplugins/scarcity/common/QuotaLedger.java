@@ -7,8 +7,10 @@ package xyz.gortex.gmcplugins.scarcity.common;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -92,6 +94,69 @@ public final class QuotaLedger<K> {
     public void reset() {
         usage.clear();
         rollingEvents.clear();
+    }
+
+    public List<Entry<K>> checkpoint() {
+        advanceWindow();
+        List<Entry<K>> entries = new ArrayList<>();
+        if (window.rollingLength != null) {
+            for (Expiry<K> event : rollingEvents) {
+                entries.add(new Entry<>(event.player, event.amounts, event.at));
+            }
+        } else {
+            usage.forEach((player, counts) -> entries.add(new Entry<>(player, counts, nextCalendarBoundary)));
+        }
+        return entries;
+    }
+
+    /** Restores into an unused ledger before accepting gameplay events. */
+    public void restore(List<Entry<K>> entries) {
+        if (!usage.isEmpty() || !rollingEvents.isEmpty()) {
+            throw new IllegalStateException("Нельзя заменять уже используемый журнал квот.");
+        }
+        advanceWindow();
+        Instant previousExpiry = observedTime;
+        for (Entry<K> entry : entries) {
+            if (window.rollingLength != null) {
+                if (entry.expiresAt == null) {
+                    throw new IllegalArgumentException("Для скользящей квоты нужен срок записи.");
+                }
+                if (!entry.expiresAt.isAfter(observedTime)) {
+                    continue;
+                }
+                if (entry.expiresAt.isBefore(previousExpiry) || rollingEvents.size() >= window.maxEvents) {
+                    throw new IllegalArgumentException("Неверный порядок или число событий скользящей квоты.");
+                }
+                previousExpiry = entry.expiresAt;
+                rollingEvents.addLast(new Expiry<>(entry.player, new HashMap<>(entry.amounts), entry.expiresAt));
+            } else if (!Objects.equals(nextCalendarBoundary, entry.expiresAt)) {
+                if (window.calendarPeriod != null && entry.expiresAt != null
+                        && !entry.expiresAt.isAfter(observedTime)) {
+                    continue;
+                }
+                throw new IllegalArgumentException("Запись квоты относится к другому окну.");
+            }
+            if (!usage.containsKey(entry.player) && usage.size() == maxPlayers) {
+                throw new IllegalArgumentException("В сохранённых квотах превышен player-limit.");
+            }
+            Map<K, Integer> counts = usage.computeIfAbsent(entry.player, ignored -> new HashMap<>());
+            entry.amounts.forEach((key, amount) -> counts.merge(key, amount, Math::addExact));
+        }
+    }
+
+    public static final class Entry<K> {
+        public final UUID player;
+        public final Map<K, Integer> amounts;
+        public final Instant expiresAt;
+
+        public Entry(UUID player, Map<K, Integer> amounts, Instant expiresAt) {
+            this.player = Objects.requireNonNull(player);
+            if (amounts.isEmpty() || amounts.values().stream().anyMatch(amount -> amount == null || amount <= 0)) {
+                throw new IllegalArgumentException("Снимок квоты должен содержать положительные количества.");
+            }
+            this.amounts = Collections.unmodifiableMap(new HashMap<>(amounts));
+            this.expiresAt = expiresAt;
+        }
     }
 
     private void advanceWindow() {

@@ -6,6 +6,8 @@ package xyz.gortex.gmcplugins.scarcity.paper;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -49,6 +51,7 @@ import org.bukkit.plugin.ServicesManager;
 import org.bukkit.scheduler.BukkitScheduler;
 import org.bukkit.scheduler.BukkitTask;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import xyz.gortex.gmcplugins.core.GCoreApi;
 import xyz.gortex.gmcplugins.core.data.DatabaseRegistration;
 import xyz.gortex.gmcplugins.core.data.DatabaseService;
@@ -61,6 +64,53 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class VolatileQuotasTest {
     private static final String ENABLED = "enable-volatile-quotas: true\nworlds: [mine, mine2]\nplayer-limit: 10\n";
+
+    @Test
+    void restoresPersonalQuotaAndSavesResetInBackground(@TempDir Path home) throws Exception {
+        UUID player = UUID.randomUUID();
+        String config = ENABLED + "quotas: {IRON_ORE: 1}\npersistence: {enabled: true, interval-seconds: 1}";
+        Fixture first = new Fixture(config, true, home);
+        assertTrue(first.breakBlock(player, Material.IRON_ORE, "mine", false));
+        try {
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3);
+            while (true) {
+                first.tick.run();
+                if (!first.breakBlock(player, Material.IRON_ORE, "mine", false)) {
+                    break;
+                }
+                assertTrue(System.nanoTime() < deadline);
+                Thread.sleep(5);
+            }
+            first.tick.run();
+            Path file = home.resolve("local-quotas.tsv");
+            while (!Files.exists(file)) {
+                assertTrue(System.nanoTime() < deadline);
+                Thread.sleep(5);
+            }
+            assertTrue(first.breakBlock(player, Material.IRON_ORE, "mine", false));
+        } finally {
+            first.listener.close();
+        }
+        Fixture restarted = new Fixture(config, true, home);
+        try {
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3);
+            UUID other = UUID.randomUUID();
+            while (true) {
+                restarted.tick.run();
+                if (!restarted.breakBlock(other, Material.IRON_ORE, "mine", false)) {
+                    break;
+                }
+                assertTrue(System.nanoTime() < deadline);
+                Thread.sleep(5);
+            }
+            assertTrue(restarted.breakBlock(player, Material.IRON_ORE, "mine", false));
+            restarted.listener.command(restarted.player(other, restarted.world("mine")), null,
+                    "gscarcity", new String[] {"reset", "confirm"});
+            assertFalse(restarted.breakBlock(player, Material.IRON_ORE, "mine", false));
+        } finally {
+            restarted.listener.close();
+        }
+    }
 
     @Test
     void countsSuccessfulBreaksPerPlayerAcrossConfiguredWorlds() throws Exception {
@@ -294,6 +344,10 @@ class VolatileQuotasTest {
         });
 
         Fixture(String yaml, boolean coreAvailable) throws Exception {
+            this(yaml, coreAvailable, null);
+        }
+
+        Fixture(String yaml, boolean coreAvailable, Path data) throws Exception {
             YamlConfiguration config = new YamlConfiguration();
             config.loadFromString(yaml);
             DatabaseService storage = definition -> opened;
@@ -336,6 +390,7 @@ class VolatileQuotasTest {
                     case "getConfig": return config;
                     case "getServer": return server;
                     case "getLogger": return logger;
+                    case "getDataFolder": return data.toFile();
                     case "saveDefaultConfig":
                         defaultSaved = true;
                         return null;
@@ -377,6 +432,7 @@ class VolatileQuotasTest {
                 switch (method.getName()) {
                     case "getWorld": return world;
                     case "getUniqueId": return id;
+                    case "getName": return "QuotaProbe";
                     case "hasPermission": return true;
                     case "sendMessage": return messages.add((String) args[0]);
                     default: throw new AssertionError(method);

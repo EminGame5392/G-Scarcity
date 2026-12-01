@@ -10,6 +10,8 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.HashMap;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -18,6 +20,38 @@ import static org.junit.jupiter.api.Assertions.*;
 class QuotaLedgerTest {
     private static final UUID FIRST = new UUID(0, 1);
     private static final UUID SECOND = new UUID(0, 2);
+
+    @Test
+    void restoresAllWindowsWithoutReturningSpentQuota() {
+        TestClock clock = new TestClock("2026-12-01T23:59:55Z");
+        for (QuotaWindow window : Arrays.asList(QuotaWindow.permanent(),
+                QuotaWindow.calendar(QuotaWindow.Period.DAY, ZoneOffset.UTC),
+                QuotaWindow.rolling(Duration.ofSeconds(5), 4))) {
+            QuotaLedger<String> first = new QuotaLedger<>(2, clock, window);
+            assertTrue(first.record(FIRST, "iron", 1));
+            QuotaLedger<String> restored = new QuotaLedger<>(2, clock, window);
+            restored.restore(first.checkpoint());
+            assertFalse(restored.available(FIRST, "iron", 1));
+            assertThrows(IllegalStateException.class, () -> restored.restore(first.checkpoint()));
+            Instant start = clock.now;
+            clock.now = start.plusSeconds(5);
+            assertEquals(window.rollingLength != null || window.calendarPeriod != null, restored.available(FIRST, "iron", 1));
+            clock.now = start;
+        }
+    }
+
+    @Test
+    void rejectsMalformedCheckpointForCurrentMode() {
+        TestClock clock = new TestClock("2026-12-01T00:00:00Z");
+        Map<String, Integer> spent = Collections.singletonMap("iron", 1);
+        assertThrows(IllegalArgumentException.class, () -> new QuotaLedger<String>(2, clock,
+                QuotaWindow.rolling(Duration.ofSeconds(5), 4)).restore(Collections.singletonList(
+                        new QuotaLedger.Entry<>(FIRST, spent, null))));
+        assertThrows(IllegalArgumentException.class, () ->
+                new QuotaLedger.Entry<>(FIRST, Collections.singletonMap("iron", 0), null));
+        assertThrows(IllegalArgumentException.class, () -> new QuotaLedger<String>(1).restore(Arrays.asList(
+                new QuotaLedger.Entry<>(FIRST, spent, null), new QuotaLedger.Entry<>(SECOND, spent, null))));
+    }
 
     @Test
     void separatesResourcesAndKeepsFullPlayersBounded() {

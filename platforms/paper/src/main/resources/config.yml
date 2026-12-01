@@ -8,12 +8,16 @@ entity-drop-quotas: {}
 fishing-quotas: {}
 container-loot-quotas: {}
 crafting-quotas: {}
+crafting-bulk: false
 window:
   mode: permanent
   calendar-period: day
   calendar-zone: UTC
   rolling-seconds: 3600
   rolling-max-events: 16384
+persistence:
+  enabled: false
+  interval-seconds: 5
 network:
   enabled: false
   profile: default
