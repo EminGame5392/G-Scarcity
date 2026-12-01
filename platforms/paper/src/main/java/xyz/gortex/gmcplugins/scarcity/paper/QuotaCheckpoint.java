@@ -5,10 +5,14 @@
 package xyz.gortex.gmcplugins.scarcity.paper;
 
 import java.io.IOException;
+import java.io.BufferedWriter;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -68,9 +72,14 @@ final class QuotaCheckpoint {
 
     static <K> void write(Path file, String window, List<QuotaLedger.Entry<K>> snapshot, Function<K, String> key)
             throws IOException {
+        if (snapshot.size() > MAX_ROWS) {
+            throw new IOException("Слишком много записей контрольной точки.");
+        }
         Path temp = Files.createTempFile(file.getParent(), "quotas-", ".tmp");
         try {
-            try (java.io.BufferedWriter writer = Files.newBufferedWriter(temp, StandardCharsets.UTF_8)) {
+            try (FileChannel output = FileChannel.open(temp, StandardOpenOption.WRITE);
+                 BufferedWriter writer = new BufferedWriter(
+                         Channels.newWriter(output, StandardCharsets.UTF_8.newEncoder(), -1))) {
                 writer.write(header(window));
                 writer.newLine();
                 for (QuotaLedger.Entry<K> entry : snapshot) {
@@ -85,6 +94,8 @@ final class QuotaCheckpoint {
                     }
                     writer.newLine();
                 }
+                writer.flush();
+                output.force(true);
             }
             if (Files.size(temp) > MAX_BYTES) {
                 throw new IOException("Контрольная точка превышает 16 МиБ.");

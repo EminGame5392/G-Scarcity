@@ -115,6 +115,8 @@ public final class QuotaLedger<K> {
             throw new IllegalStateException("Нельзя заменять уже используемый журнал квот.");
         }
         advanceWindow();
+        Map<UUID, Map<K, Integer>> restoredUsage = new HashMap<>();
+        ArrayDeque<Expiry<K>> restoredEvents = new ArrayDeque<>();
         Instant previousExpiry = observedTime;
         for (Entry<K> entry : entries) {
             if (window.rollingLength != null) {
@@ -124,11 +126,11 @@ public final class QuotaLedger<K> {
                 if (!entry.expiresAt.isAfter(observedTime)) {
                     continue;
                 }
-                if (entry.expiresAt.isBefore(previousExpiry) || rollingEvents.size() >= window.maxEvents) {
+                if (entry.expiresAt.isBefore(previousExpiry) || restoredEvents.size() >= window.maxEvents) {
                     throw new IllegalArgumentException("Неверный порядок или число событий скользящей квоты.");
                 }
                 previousExpiry = entry.expiresAt;
-                rollingEvents.addLast(new Expiry<>(entry.player, new HashMap<>(entry.amounts), entry.expiresAt));
+                restoredEvents.addLast(new Expiry<>(entry.player, entry.amounts, entry.expiresAt));
             } else if (!Objects.equals(nextCalendarBoundary, entry.expiresAt)) {
                 if (window.calendarPeriod != null && entry.expiresAt != null
                         && !entry.expiresAt.isAfter(observedTime)) {
@@ -136,12 +138,14 @@ public final class QuotaLedger<K> {
                 }
                 throw new IllegalArgumentException("Запись квоты относится к другому окну.");
             }
-            if (!usage.containsKey(entry.player) && usage.size() == maxPlayers) {
+            if (!restoredUsage.containsKey(entry.player) && restoredUsage.size() == maxPlayers) {
                 throw new IllegalArgumentException("В сохранённых квотах превышен player-limit.");
             }
-            Map<K, Integer> counts = usage.computeIfAbsent(entry.player, ignored -> new HashMap<>());
+            Map<K, Integer> counts = restoredUsage.computeIfAbsent(entry.player, ignored -> new HashMap<>());
             entry.amounts.forEach((key, amount) -> counts.merge(key, amount, Math::addExact));
         }
+        usage.putAll(restoredUsage);
+        rollingEvents.addAll(restoredEvents);
     }
 
     public static final class Entry<K> {

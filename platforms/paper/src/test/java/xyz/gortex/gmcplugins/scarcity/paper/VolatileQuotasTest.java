@@ -69,6 +69,7 @@ class VolatileQuotasTest {
     void restoresPersonalQuotaAndSavesResetInBackground(@TempDir Path home) throws Exception {
         UUID player = UUID.randomUUID();
         String config = ENABLED + "quotas: {IRON_ORE: 1}\npersistence: {enabled: true, interval-seconds: 1}";
+        Path file = home.resolve("local-quotas.tsv");
         Fixture first = new Fixture(config, true, home);
         assertTrue(first.breakBlock(player, Material.IRON_ORE, "mine", false));
         try {
@@ -81,9 +82,8 @@ class VolatileQuotasTest {
                 assertTrue(System.nanoTime() < deadline);
                 Thread.sleep(5);
             }
-            first.tick.run();
-            Path file = home.resolve("local-quotas.tsv");
             while (!Files.exists(file)) {
+                first.tick.run();
                 assertTrue(System.nanoTime() < deadline);
                 Thread.sleep(5);
             }
@@ -106,6 +106,14 @@ class VolatileQuotasTest {
             assertTrue(restarted.breakBlock(player, Material.IRON_ORE, "mine", false));
             restarted.listener.command(restarted.player(other, restarted.world("mine")), null,
                     "gscarcity", new String[] {"reset", "confirm"});
+            assertTrue(restarted.breakBlock(player, Material.IRON_ORE, "mine", false));
+            assertFalse(restarted.messages.contains("Локальные квоты сброшены."));
+            while (!restarted.messages.contains("Локальные квоты сброшены.")) {
+                restarted.tick.run();
+                assertTrue(System.nanoTime() < deadline);
+                Thread.sleep(5);
+            }
+            assertEquals(1, Files.readAllLines(file).size());
             assertFalse(restarted.breakBlock(player, Material.IRON_ORE, "mine", false));
         } finally {
             restarted.listener.close();

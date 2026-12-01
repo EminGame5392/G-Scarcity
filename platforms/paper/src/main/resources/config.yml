@@ -34,3 +34,5 @@ messages:
   no-command-permission: 'Нет права на команду.'
   confirm-reset: 'Чтобы сбросить локальные квоты, выполните /gscarcity reset confirm.'
   reset: 'Локальные квоты сброшены.'
+  reset-saving: 'Записываю сброс локальных квот.'
+  reset-failed: 'Сброс не сохранён. Локальные квоты остались прежними.'

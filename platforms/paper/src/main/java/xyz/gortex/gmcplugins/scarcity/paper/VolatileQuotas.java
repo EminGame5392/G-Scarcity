@@ -194,15 +194,30 @@ final class VolatileQuotas implements Listener {
                     "Чтобы сбросить локальные квоты, выполните /gscarcity reset confirm."));
             return true;
         }
-        if (persistence != null && !persistence.ready()) {
-            sender.sendMessage(plugin.getConfig().getString("messages.not-ready", "Локальные квоты недоступны."));
+        if (persistence != null) {
+            if (!persistence.ready()) {
+                sender.sendMessage(plugin.getConfig().getString("messages.not-ready", "Локальные квоты недоступны."));
+                return true;
+            }
+            sender.sendMessage(plugin.getConfig().getString("messages.reset-saving", "Записываю сброс локальных квот."));
+            persistence.reset(success -> {
+                if (success) {
+                    announceReset(sender);
+                } else {
+                    sender.sendMessage(plugin.getConfig().getString("messages.reset-failed",
+                            "Сброс не сохранён. Локальные квоты остались прежними."));
+                }
+            });
             return true;
         }
         ledger.reset();
-        changed();
+        announceReset(sender);
+        return true;
+    }
+
+    private void announceReset(CommandSender sender) {
         plugin.getLogger().info(() -> "Локальные квоты сброшены оператором " + sender.getName());
         sender.sendMessage(plugin.getConfig().getString("messages.reset", "Локальные квоты сброшены."));
-        return true;
     }
 
     private void showStatus(CommandSender sender, String requestedPage) {

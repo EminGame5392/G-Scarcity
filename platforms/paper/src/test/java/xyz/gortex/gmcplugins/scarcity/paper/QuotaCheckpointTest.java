@@ -18,6 +18,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.UUID;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -26,6 +28,30 @@ import xyz.gortex.gmcplugins.scarcity.common.QuotaWindow;
 
 class QuotaCheckpointTest {
     @TempDir Path home;
+
+    @Test
+    void refusesToReplaceReadableCheckpointWithTooManyRows() throws Exception {
+        UUID player = UUID.randomUUID();
+        Path file = home.resolve("local-quotas.tsv");
+        varLikeSource(player, file);
+        QuotaLedger.Entry<String> entry = new QuotaLedger.Entry<>(player, Collections.singletonMap("ore", 1), null);
+        assertThrows(IOException.class, () -> QuotaCheckpoint.write(
+                file, "permanent", Collections.nCopies(65_537, entry), Function.identity()));
+        assertEquals(2, QuotaCheckpoint.read(file, "permanent", Function.identity()).get(0).amounts.get("ore"));
+    }
+
+    @Test
+    void incompatibleRowDoesNotLeavePartialRestoredUsage() {
+        UUID player = UUID.randomUUID();
+        QuotaLedger<String> ledger = new QuotaLedger<>(1);
+        QuotaLedger.Entry<String> valid = new QuotaLedger.Entry<>(player, Collections.singletonMap("ore", 1), null);
+        QuotaLedger.Entry<String> invalid = new QuotaLedger.Entry<>(
+                player, Collections.singletonMap("ore", 1), Instant.EPOCH);
+        assertThrows(IllegalArgumentException.class, () -> ledger.restore(Arrays.asList(valid, invalid)));
+        assertEquals(3, ledger.remaining(player, "ore", 3));
+        ledger.restore(Collections.singletonList(valid));
+        assertEquals(2, ledger.remaining(player, "ore", 3));
+    }
 
     @Test
     void persistsPermanentQuotaAndRejectsAnIncompatibleWindow() throws Exception {
