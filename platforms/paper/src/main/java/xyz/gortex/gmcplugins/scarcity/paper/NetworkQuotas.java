@@ -29,6 +29,7 @@ import xyz.gortex.gmcplugins.core.data.DatabaseRegistration;
 import xyz.gortex.gmcplugins.core.data.DatabaseService;
 
 final class NetworkQuotas {
+    private static final int OPEN_RETRY_LIMIT = 60;
     private final Plugin plugin;
     private final DatabaseService databases;
     private final DatabaseDefinition definition;
@@ -44,6 +45,8 @@ final class NetworkQuotas {
     private CompletableFuture<NetworkQuotaStorage.Grant> pending;
     private Demand inFlight;
     private boolean warningLogged;
+    private int openRetryDelay;
+    private int openRetryRemaining;
 
     NetworkQuotas(Plugin plugin, GCoreApi core, ConfigurationSection config) {
         this.plugin = plugin;
@@ -117,11 +120,7 @@ final class NetworkQuotas {
                 }
                 warningLogged = false;
             } catch (CompletionException | CancellationException failure) {
-                warn("Запрос резерва не подтверждён", failure);
-                if (inFlight.canRetry()) {
-                    demands.remove(inFlight.key);
-                    demands.put(inFlight.key, inFlight);
-                }
+                retry(inFlight, failure);
             } finally {
                 pending = null;
                 inFlight = null;
@@ -143,8 +142,22 @@ final class NetworkQuotas {
                 inFlight = null;
                 return;
             }
-            pending = storage.transaction(db -> NetworkQuotaStorage.reserve(db, request.id, request.key, request.limit,
-                    Math.max(batch, request.minimum), request.minimum, window, lease)).toCompletableFuture();
+            try {
+                pending = storage.transaction(db -> NetworkQuotaStorage.reserve(db, request.id, request.key,
+                        request.limit, Math.max(batch, request.minimum), request.minimum, window, lease))
+                        .toCompletableFuture();
+            } catch (RuntimeException failure) {
+                retry(request, failure);
+                inFlight = null;
+            }
+        }
+    }
+
+    private void retry(Demand request, RuntimeException failure) {
+        warn("Запрос резерва не подтверждён", failure);
+        if (request.canRetry()) {
+            demands.remove(request.key);
+            demands.put(request.key, request);
         }
     }
 
@@ -154,19 +167,33 @@ final class NetworkQuotas {
             return;
         }
         if (opening == null) {
-            opening = databases.open(definition).toCompletableFuture();
+            if (openRetryRemaining > 0) {
+                openRetryRemaining--;
+                return;
+            }
+            try {
+                opening = databases.open(definition).toCompletableFuture();
+            } catch (RuntimeException failure) {
+                retryOpen(failure);
+            }
         } else if (opening.isDone()) {
             try {
                 storage = opening.getNow(null);
                 warningLogged = false;
+                openRetryDelay = 0;
             } catch (CompletionException | CancellationException failure) {
-                warn("Хранилище сетевой квоты недоступно", failure);
+                retryOpen(failure);
             } finally {
                 opening = null;
             }
         }
     }
 
+    private void retryOpen(RuntimeException failure) {
+        warn("Хранилище сетевой квоты недоступно", failure);
+        openRetryDelay = Math.min(OPEN_RETRY_LIMIT, Math.max(2, openRetryDelay * 2));
+        openRetryRemaining = openRetryDelay;
+    }
     private void warn(String message, RuntimeException failure) {
         if (!warningLogged) {
             Throwable cause = failure instanceof CompletionException ? failure.getCause() : failure;

@@ -166,6 +166,46 @@ class VolatileQuotasTest {
     }
 
     @Test
+    void retriesStorageOpeningWithoutFloodAndKeepsQuotaClosedUntilConfirmed() throws Exception {
+        Fixture state = new Fixture(ENABLED + "quotas: {IRON_ORE: 3}\nnetwork: {enabled: true}", true);
+        UUID player = UUID.randomUUID();
+        try {
+            state.rejectOpenSynchronously = true;
+            state.tick.run();
+            state.rejectOpenSynchronously = false;
+            state.tick.run();
+            state.tick.run();
+            assertEquals(1, state.openCalls);
+            assertTrue(state.breakBlock(player, Material.IRON_ORE, "mine", false));
+
+            state.tick.run();
+            assertEquals(2, state.openCalls);
+            state.opened.completeExceptionally(new IllegalStateException("Нет соединения"));
+            state.tick.run();
+            state.opened = new CompletableFuture<>();
+            for (int tick = 0; tick < 4; tick++) {
+                state.tick.run();
+            }
+            assertEquals(2, state.openCalls);
+            state.tick.run();
+            assertEquals(3, state.openCalls);
+            state.opened.complete(state.database);
+            state.tick.run();
+            state.rejectReservationSynchronously = true;
+            state.tick.run();
+            assertTrue(state.breakBlock(player, Material.IRON_ORE, "mine", false));
+            state.rejectReservationSynchronously = false;
+            state.tick.run();
+            state.reservation.complete(new NetworkQuotaStorage.Grant(1, Long.MAX_VALUE));
+            state.tick.run();
+            assertFalse(state.breakBlock(player, Material.IRON_ORE, "mine", false));
+            assertTrue(state.breakBlock(player, Material.IRON_ORE, "mine", false));
+        } finally {
+            state.listener.close();
+        }
+    }
+
+    @Test
     void closesRegistrationThatBecomesAvailableAfterDisable() throws Exception {
         Fixture state = new Fixture(ENABLED + "quotas: {}\nnetwork: {enabled: true}", true);
         state.tick.run();
@@ -340,12 +380,18 @@ class VolatileQuotasTest {
         boolean databaseClosed;
         VolatileQuotas listener;
         Runnable tick;
-        final CompletableFuture<DatabaseRegistration> opened = new CompletableFuture<>();
+        CompletableFuture<DatabaseRegistration> opened = new CompletableFuture<>();
         CompletableFuture<NetworkQuotaStorage.Grant> reservation;
+        int openCalls;
+        boolean rejectOpenSynchronously;
+        boolean rejectReservationSynchronously;
         final DatabaseRegistration database = fake(DatabaseRegistration.class, (proxy, method, args) -> {
             if (method.getName().equals("close")) {
                 databaseClosed = true;
                 return null;
+            }
+            if (rejectReservationSynchronously) {
+                throw new IllegalStateException("Очередь резервирования закрыта.");
             }
             reservation = new CompletableFuture<>();
             return reservation;
@@ -358,7 +404,13 @@ class VolatileQuotasTest {
         Fixture(String yaml, boolean coreAvailable, Path data) throws Exception {
             YamlConfiguration config = new YamlConfiguration();
             config.loadFromString(yaml);
-            DatabaseService storage = definition -> opened;
+            DatabaseService storage = definition -> {
+                openCalls++;
+                if (rejectOpenSynchronously) {
+                    throw new IllegalStateException("Очередь открытия закрыта.");
+                }
+                return opened;
+            };
             GCoreApi core = fake(GCoreApi.class, (proxy, method, args) ->
                     fake(method.getReturnType(), (services, serviceMethod, keys) -> Optional.of(storage)));
             BukkitTask task = fake(BukkitTask.class, (proxy, method, args) -> {
